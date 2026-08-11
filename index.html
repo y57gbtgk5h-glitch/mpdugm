@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>計算結果専用アナライザー</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background-color: #000; color: #fff; font-family: sans-serif; overflow: hidden; }
+    
+    #video { width: 100vw; height: 100vh; object-fit: contain; }
+    
+    /* 計算式が入る中央のピンポイント枠 */
+    .roi-box {
+      position: absolute;
+      top: 35%; left: 10%; width: 80%; height: 30%;
+      border: 4px dashed #00ff00;
+      pointer-events: none;
+      box-shadow: 0 0 15px rgba(0, 255, 0, 0.5);
+    }
+    .roi-label {
+      position: absolute; top: -25px; left: 0;
+      background: #00ff00; color: #000; font-size: 12px; font-weight: bold; padding: 2px 8px;
+    }
+    
+    /* 答えをデカデカと表示 */
+    .answer-panel {
+      position: absolute;
+      bottom: 0; left: 0; width: 100%; height: 30vh;
+      background: rgba(0, 0, 0, 0.95);
+      padding: 10px;
+      display: flex; flex-direction: column; justify-content: center; align-items: center;
+      border-top: 4px solid #00ff00;
+    }
+    .read-raw { font-size: 12px; color: #888; margin-bottom: 5px; }
+    .ans-results {
+      display: flex; justify-content: space-around; width: 100%;
+      font-size: 42px; font-weight: bold; color: #ffff00;
+      text-shadow: 0 0 15px rgba(255, 255, 0, 0.8);
+    }
+    .ans-box { text-align: center; flex: 1; }
+    .ans-label { font-size: 14px; color: #00ff00; }
+    
+    .controls {
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 10;
+    }
+    .btn {
+      padding: 20px 40px; font-size: 22px; font-weight: bold;
+      background: #00ff00; border: none; border-radius: 12px; color: #000;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="controls" id="controls">
+    <button class="btn" onclick="startApp()">計算モード起動</button>
+  </div>
+
+  <video id="video" autoplay playsinline muted></video>
+
+  <!-- 2つの計算式を入れるターゲット枠 -->
+  <div class="roi-box">
+    <div class="roi-label">★ここに2つの計算式を入れる★</div>
+  </div>
+
+  <!-- 計算結果のみ表示 -->
+  <div class="answer-panel">
+    <div id="read-raw" class="read-raw">読み取り結果待機中...</div>
+    <div class="ans-results">
+      <div class="ans-box">
+        <div class="ans-label">【左の計算結果】</div>
+        <div id="left-ans">--</div>
+      </div>
+      <div style="font-size: 30px; color: #555;">|</div>
+      <div class="ans-box">
+        <div class="ans-label">【右の計算結果】</div>
+        <div id="right-ans">--</div>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <script>
+    let worker;
+    let isProcessing = false;
+
+    async function startApp() {
+      document.getElementById('controls').style.display = 'none';
+      const video = document.getElementById('video');
+      
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { exact: "environment" } }
+        });
+        video.srcObject = stream;
+      } catch (e) {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+      }
+
+      document.getElementById('read-raw').innerText = "計算エンジン初期化中...";
+      
+      // 英語+数字エンジンで爆速化
+      worker = await Tesseract.createWorker('eng');
+      // 読み取る文字を数字と四則演算記号だけに限定（処理速度を極限まで上げる）
+      await worker.setParameters({
+        tessedit_char_whitelist: '0123456789+-*xX/÷',
+      });
+      
+      document.getElementById('read-raw').innerText = "枠内に計算式を捉えてください";
+      
+      // 0.25秒ごとに認識をぶん回す
+      setInterval(captureAndCalculate, 250);
+    }
+
+    async function captureAndCalculate() {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      const video = document.getElementById('video');
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas.getContext('2d');
+
+      if (video.readyState !== video.HAVE_ENOUGH_DATA) {
+        isProcessing = false;
+        return;
+      }
+
+      // 中央の計算式枠だけを切り抜き
+      const vW = video.videoWidth;
+      const vH = video.videoHeight;
+      const roiX = vW * 0.10;
+      const roiY = vH * 0.35;
+      const roiW = vW * 0.80;
+      const roiH = vH * 0.30;
+
+      canvas.width = roiW;
+      canvas.height = roiH;
+      ctx.drawImage(video, roiX, roiY, roiW, roiH, 0, 0, roiW, roiH);
+
+      try {
+        const { data: { text } } = await worker.recognize(canvas);
+        const cleanText = text.replace(/\s+/g, '');
+
+        if (cleanText.length > 0) {
+          document.getElementById('read-raw').innerText = "検出: " + cleanText;
+          parseAndEval(cleanText);
+        }
+      } catch (err) {
+        console.error(err);
+      }
+
+      isProcessing = false;
+    }
+
+    // 計算式を分離して実行する関数
+    function parseAndEval(rawText) {
+      // × や ÷ を JavaScript で計算できる * や / に置換
+      let sanitized = rawText.replace(/[xX]/g, '*').replace(/÷/g, '/');
+      
+      // 式っぽい記号（数字＋演算子＋数字）を抽出
+      const matches = sanitized.match(/\d+[\+\-\*\/]\d+/g);
+
+      if (matches && matches.length >= 1) {
+        // 1つ目の式（左）
+        try {
+          const leftResult = eval(matches[0]);
+          document.getElementById('left-ans').innerText = leftResult;
+        } catch(e) {}
+
+        // 2つ目の式（右）
+        if (matches.length >= 2) {
+          try {
+            const rightResult = eval(matches[1]);
+            document.getElementById('right-ans').innerText = rightResult;
+          } catch(e) {}
+        }
+      }
+    }
+  </script>
+</body>
+</html>
